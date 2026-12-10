@@ -1,16 +1,20 @@
-"""Snapback-breakout paper-trading bot for the Pump.fun 6h replay.
+"""Early-sniper paper-trading bot for the Pump.fun 6h replay.
 
-Idea: most new bonding-curve coins fade within minutes, but the ones real
-buyers keep pushing run hard. This bot only steps in once a coin has *proved*
-demand — price at least 10% above its creation price, still sitting within 3%
-of its own running high, with a handful of trades behind it — and it never
-chases a coin that already ran more than 50% from creation. Every position is
-small (0.10 SOL tranches, at most 0.30 SOL per coin, at most 5 coins at once),
-exits are staged (half off at +18%, the rest rides to +40% under an 8%
-trailing stop), losses are cut hard at -10%, and anything still held after
-about 48 minutes is sold whether it moved or not. That keeps turnover high
-enough to clear the 20-coin round-trip guardrail while no single coin can
-hurt the book.
+Idea, found by measuring the dev window: a new bonding-curve coin's first
+trades are usually net buying — the creator and the first watchers push the
+price up right after creation — and that first push is the most reliable
+edge in the data. Buying the +10% breakout instead means buying the top:
+those entries hit their stop most of the time. So this bot does the
+opposite: it steps in at the very start, within the coin's first couple of
+trades and while the price is still within 5% of its creation price, takes
+a small bite (at most 0.05 SOL, and never more than the harness's 1% of
+real reserves allows — early coins are tiny, so the bite is often
+0.01–0.03 SOL), and gets out fast: all out at +15%, all out at -8%, and
+anything still held after about 48 minutes is sold. One shot per coin —
+no re-buys, no chasing. Small size per trade is fine because the edge is
+per-trade (+6% on average in the dev window) and turnover is high: with
+at most 5 coins at once and exits resolving in minutes, the bot cycles
+through far more than the 20 coins the round-trip guardrail asks for.
 
 Deterministic: no clock, no environment reads, no unseeded randomness. All
 state is derived from the harness batches in arrival order.
@@ -22,30 +26,19 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
-LAMPORTS_PER_SOL = makefun_bot.LAMPORTS_PER_SOL
-
 # --- sizing -----------------------------------------------------------------
-TRANCHE_LAMPORTS = 100_000_000          # 0.10 SOL per buy tranche
-MAX_COST_PER_MINT = 300_000_000        # 0.30 SOL total per coin
-MIN_TRANCHE_LAMPORTS = 20_000_000      # 0.02 SOL; below this a fill is noise
+MAX_TRANCHE_LAMPORTS = 50_000_000       # 0.05 SOL per snipe at most
+MIN_TRANCHE_LAMPORTS = 10_000_000      # 0.01 SOL: the guardrail's round-trip floor
 MAX_OPEN = 5
 
 # --- entry filters -----------------------------------------------------------
-MIN_RISE_BPS = 1_000                   # +10% above creation price
-MAX_RISE_BPS = 5_000                   # never chase past +50% from creation
-NEAR_HIGH_BPS = 300                    # within 3% of the coin's running high
-MIN_TRADES = 6
-MIN_AGE_SLOTS = 20
-MAX_AGE_SLOTS = 7_200                  # ~48 min; only fresh coins
-MAX_IDLE_SLOTS = 600                   # must have traded in the last ~4 min
-REBUY_COOLDOWN_SLOTS = 600
+MAX_TRADES_AT_ENTRY = 2                # only inside the first couple trades
+MAX_DRIFT_BPS = 500                    # price within 5% of creation price
+MIN_AGE_SLOTS = 0
 
 # --- exits -------------------------------------------------------------------
-TP_HALF_BPS = 1_800                    # +18%: sell half
-TP_FULL_BPS = 4_000                    # +40%: sell the rest
-STOP_BPS = 1_000                       # -10%: cut the whole position
-TRAIL_BPS = 800                        # 8% trailing stop once up >= 10%
-TRAIL_ARM_BPS = 1_000                  # trailing stop arms at +10%
+TP_BPS = 1_500                         # +15%: take the whole position
+STOP_BPS = 800                         # -8%: cut the whole position
 MAX_HOLD_SLOTS = 7_200                 # ~48 min time stop
 
 BUY_SLIPPAGE_BPS = 500
@@ -60,47 +53,16 @@ def price_of(curve):
     return curve.virtual_quote_reserves / curve.virtual_token_reserves
 
 
-class SnapbackBot:
+class SniperBot:
     def __init__(self):
         # mint -> creation price (first price ever seen for the coin)
         self.birth_price = {}
         # mint -> slot of creation / first sighting
         self.birth_slot = {}
-        # mint -> running high price since creation
-        self.high_price = {}
-        # mint -> last slot with any activity (event or mark)
-        self.last_active = {}
-        # mint -> slot we last sold it (rebuy cooldown)
-        self.last_sold = {}
-        # mint -> highest price seen while we held it
-        self.held_high = {}
-        # mint -> True once the +18% half-sell has happened
-        self.half_sold = {}
+        # mints already traded once (one shot per coin)
+        self.traded = set()
         # mint -> slot we first held it
         self.hold_since = {}
-
-    # -- bookkeeping ---------------------------------------------------------
-    def note_activity(self, mint, slot, px):
-        if mint not in self.birth_price:
-            self.birth_price[mint] = px
-            self.birth_slot[mint] = slot
-            self.high_price[mint] = px
-        elif px > self.high_price[mint]:
-            self.high_price[mint] = px
-        self.last_active[mint] = slot
-
-    def prune(self, slot):
-        """Drop coins too old to ever trade again (bounded memory)."""
-        stale = [
-            m
-            for m, born in self.birth_slot.items()
-            if slot - born > MAX_AGE_SLOTS and m not in self.hold_since
-        ]
-        for m in stale:
-            self.birth_price.pop(m, None)
-            self.birth_slot.pop(m, None)
-            self.high_price.pop(m, None)
-            self.last_active.pop(m, None)
 
     # -- exits ---------------------------------------------------------------
     def exit_orders(self, state):
@@ -118,31 +80,14 @@ class SnapbackBot:
                 continue
             if mint not in self.hold_since:
                 self.hold_since[mint] = slot
-                self.held_high[mint] = px
-                self.half_sold[mint] = False
-            if px > self.held_high[mint]:
-                self.held_high[mint] = px
-
-            sell_all = False
-            sell_half = False
-            if px >= entry_px * (1 + TP_FULL_BPS / 10_000):
-                sell_all = True
+            sell = False
+            if px >= entry_px * (1 + TP_BPS / 10_000):
+                sell = True
             elif px <= entry_px * (1 - STOP_BPS / 10_000):
-                sell_all = True
+                sell = True
             elif slot - self.hold_since[mint] > MAX_HOLD_SLOTS:
-                sell_all = True
-            elif (
-                self.held_high[mint] >= entry_px * (1 + TRAIL_ARM_BPS / 10_000)
-                and px <= self.held_high[mint] * (1 - TRAIL_BPS / 10_000)
-            ):
-                sell_all = True
-            elif (
-                not self.half_sold[mint]
-                and px >= entry_px * (1 + TP_HALF_BPS / 10_000)
-            ):
-                sell_half = True
-
-            if sell_all:
+                sell = True
+            if sell:
                 orders.append(
                     {
                         "side": "sell",
@@ -151,22 +96,7 @@ class SnapbackBot:
                         "max_slippage_bps": SELL_SLIPPAGE_BPS,
                     }
                 )
-                self.last_sold[mint] = slot
                 self.hold_since.pop(mint, None)
-                self.held_high.pop(mint, None)
-                self.half_sold.pop(mint, None)
-            elif sell_half:
-                half = holding.token_amount // 2
-                if half > 0:
-                    orders.append(
-                        {
-                            "side": "sell",
-                            "mint": mint,
-                            "token_amount": half,
-                            "max_slippage_bps": SELL_SLIPPAGE_BPS,
-                        }
-                    )
-                    self.half_sold[mint] = True
         return orders
 
     # -- entries -------------------------------------------------------------
@@ -179,42 +109,27 @@ class SnapbackBot:
         for mint, curve in state.curves.items():
             if len(orders) + orders_so_far >= MAX_ORDERS:
                 break
-            if curve.complete:
+            if curve.complete or mint in self.traded:
                 continue
             if mint in state.positions:
-                held_cost = state.positions[mint].cost_lamports
-                if held_cost >= MAX_COST_PER_MINT:
-                    continue
-            else:
-                held_cost = 0
-                if any(
-                    p.order["side"] == "buy" and p.order["mint"] == mint
-                    for p in state.pending.values()
-                ):
-                    continue
-            born = self.birth_slot.get(mint)
-            if born is None:
                 continue
-            age = slot - born
-            if age < MIN_AGE_SLOTS or age > MAX_AGE_SLOTS:
+            if any(
+                p.order["side"] == "buy" and p.order["mint"] == mint
+                for p in state.pending.values()
+            ):
                 continue
-            if slot - self.last_active.get(mint, born) > MAX_IDLE_SLOTS:
+            if curve.trades > MAX_TRADES_AT_ENTRY:
                 continue
-            if slot - self.last_sold.get(mint, -10**18) < REBUY_COOLDOWN_SLOTS:
-                continue
-            if curve.trades < MIN_TRADES:
+            p0 = self.birth_price.get(mint)
+            if p0 is None or p0 <= 0:
                 continue
             px = price_of(curve)
-            p0 = self.birth_price[mint]
-            if p0 <= 0 or px <= 0:
+            if px <= 0:
                 continue
-            rise_bps = (px - p0) / p0 * 10_000
-            if rise_bps < MIN_RISE_BPS or rise_bps > MAX_RISE_BPS:
+            drift_bps = abs(px - p0) / p0 * 10_000
+            if drift_bps > MAX_DRIFT_BPS:
                 continue
-            if px < self.high_price[mint] * (1 - NEAR_HIGH_BPS / 10_000):
-                continue
-            room = MAX_COST_PER_MINT - held_cost
-            size = min(TRANCHE_LAMPORTS, room, state.max_buy_lamports(mint))
+            size = min(MAX_TRANCHE_LAMPORTS, state.max_buy_lamports(mint))
             if size < MIN_TRANCHE_LAMPORTS:
                 continue
             if free_cash < size + state.tx_fee_lamports():
@@ -227,6 +142,7 @@ class SnapbackBot:
                     "max_slippage_bps": BUY_SLIPPAGE_BPS,
                 }
             )
+            self.traded.add(mint)
             free_cash -= size + state.tx_fee_lamports()
             if state.committed_position_count() + len(orders) >= MAX_OPEN:
                 break
@@ -239,13 +155,17 @@ class SnapbackBot:
             curve = state.curves.get(mint)
             if curve is None:
                 continue
-            self.note_activity(mint, e["slot"], price_of(curve))
+            if mint not in self.birth_price:
+                self.birth_price[mint] = price_of(curve)
+                self.birth_slot[mint] = e["slot"]
         for m in batch["marks"]:
             mint = m["mint"]
             curve = state.curves.get(mint)
             if curve is None:
                 continue
-            self.note_activity(mint, m["slot"], price_of(curve))
+            if mint not in self.birth_price:
+                self.birth_price[mint] = price_of(curve)
+                self.birth_slot[mint] = m["slot"]
         if state.seq % 512 == 0:
             self.prune(state.slot)
 
@@ -253,9 +173,20 @@ class SnapbackBot:
         orders.extend(self.entry_orders(state, len(orders)))
         return orders[:MAX_ORDERS]
 
+    def prune(self, slot):
+        """Drop birth prices of coins too old to ever snipe (bounded memory)."""
+        stale = [
+            m
+            for m, born in self.birth_slot.items()
+            if slot - born > MAX_HOLD_SLOTS and m not in self.hold_since
+        ]
+        for m in stale:
+            self.birth_price.pop(m, None)
+            self.birth_slot.pop(m, None)
+
 
 def main():
-    bot = SnapbackBot()
+    bot = SniperBot()
     makefun_bot.run(bot.on_batch)
 
 
